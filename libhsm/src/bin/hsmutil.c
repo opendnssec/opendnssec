@@ -71,7 +71,7 @@ usage ()
     fprintf(stderr,"  login\n");
     fprintf(stderr,"  logout\n");
     fprintf(stderr,"  list [repository]\n");
-    fprintf(stderr,"  generate <repository> rsa|dsa|gost|ecdsa [keysize]\n");
+    fprintf(stderr,"  generate <repository> rsa|dsa|gost|ecdsa|mldsa [keysize]\n");
     fprintf(stderr,"  copy <id> <repository> <newid>\n");
     fprintf(stderr,"  remove <id>\n");
     fprintf(stderr,"  purge <repository>\n");
@@ -251,6 +251,10 @@ cmd_generate (int argc, char *argv[])
             printf("Expecting 256 or 384.\n");
             return -1;
         }
+    } else if (!strcasecmp(algorithm, "mldsa")) {
+        printf("Generating an ML-DSA-44 key in repository: %s\n",
+            repository);
+        key = hsm_generate_mldsa_key(ctx, repository);
     } else {
         printf("Unknown algorithm: %s\n", algorithm);
         return -1;
@@ -532,6 +536,17 @@ cmd_dnskey (int argc, char *argv[])
             }
             if (key_info->keysize != 384) {
                 printf("The key is a ECDSA/%lu, expecting ECDSA/384 for this algorithm.\n", key_info->keysize);
+                libhsm_key_info_free(key_info);
+                free(key);
+                free(name);
+                free(id);
+                return -1;
+            }
+            break;
+        case LDNS_SIGN_MLDSA44:
+        case LDNS_SIGN_MTLMLDSA44:
+            if (strcmp(key_info->algorithm_name, "ML-DSA") != 0) {
+                printf("Not an ML-DSA key, the key is of algorithm %s.\n", key_info->algorithm_name);
                 libhsm_key_info_free(key_info);
                 free(key);
                 free(name);

@@ -46,11 +46,19 @@
 
 #define HSM_MAX_ALGONAME 16
 
+#ifndef LDNS_SIGN_MLDSA44
+#define LDNS_SIGN_MLDSA44 18
+#endif
+
+#ifndef LDNS_SIGN_MTLMLDSA44
+#define LDNS_SIGN_MTLMLDSA44 19
+#endif
+
 #define HSM_ERROR_MSGSIZE 512
 
 /* TODO: depends on type and key, or just leave it at current
  * maximum? */
-#define HSM_MAX_SIGNATURE_LENGTH 512
+#define HSM_MAX_SIGNATURE_LENGTH 8192
 
 /* Note that this constant also determines the size of the shared PIN memory.
  * Increasing this size requires any existing memory to be removed and should
@@ -416,6 +424,11 @@ libhsm_key_t *
 hsm_generate_eddsa_key(hsm_ctx_t *context,
                        const char *repository,
                        const char *curve);
+
+/*! Generate an ML-DSA-44 key pair in the HSM. */
+extern libhsm_key_t *
+hsm_generate_mldsa_key(hsm_ctx_t *context,
+                       const char *repository);
 
 /*! Remove a key pair from HSM
 

@@ -1275,6 +1275,9 @@ hsm_get_key_size(hsm_ctx_t *ctx, const hsm_session_t *session,
             return hsm_get_key_size_ecdsa(ctx, session, key);
         case CKK_EC_EDWARDS:
             return hsm_get_key_size_eddsa(ctx, session, key);
+        case CKK_ML_DSA:
+            /* ML-DSA-44 public key is 1312 bytes. */
+            return 1312;
         default:
             return 0;
     }
@@ -1905,6 +1908,69 @@ hsm_get_key_rdata_eddsa(hsm_ctx_t *ctx, hsm_session_t *session,
     return rdf;
 }
 
+static unsigned char *
+hsm_get_key_mldsa_value(hsm_ctx_t *ctx, const hsm_session_t *session,
+                        const libhsm_key_t *key, CK_ULONG *data_len)
+{
+    CK_RV rv;
+    CK_BYTE_PTR value = NULL;
+    CK_ATTRIBUTE template[] = {
+        {CKA_VALUE, NULL, 0},
+    };
+
+    if (!session || !session->module || !key || !data_len) {
+        return NULL;
+    }
+    rv = ((CK_FUNCTION_LIST_PTR)session->module->sym)->C_GetAttributeValue(
+                                      session->session,
+                                      key->public_key,
+                                      template,
+                                      1);
+    if (hsm_pkcs11_check_error(ctx, rv, "C_GetAttributeValue")) {
+        return NULL;
+    }
+    *data_len = template[0].ulValueLen;
+    if (*data_len == 0) {
+        hsm_ctx_set_error(ctx, -1, "hsm_get_key_mldsa_value()",
+            "Empty ML-DSA public key value");
+        return NULL;
+    }
+    value = malloc(*data_len);
+    if (!value) {
+        hsm_ctx_set_error(ctx, -1, "hsm_get_key_mldsa_value()",
+            "Error allocating memory for value");
+        return NULL;
+    }
+    template[0].pValue = value;
+    rv = ((CK_FUNCTION_LIST_PTR)session->module->sym)->C_GetAttributeValue(
+                                      session->session,
+                                      key->public_key,
+                                      template,
+                                      1);
+    if (hsm_pkcs11_check_error(ctx, rv, "get attribute value")) {
+        free(value);
+        return NULL;
+    }
+    if (*data_len != template[0].ulValueLen) {
+        hsm_ctx_set_error(ctx, -1, "hsm_get_key_mldsa_value()",
+            "HSM returned two different lengths for CKA_VALUE");
+        free(value);
+        return NULL;
+    }
+    return value;
+}
+
+static ldns_rdf *
+hsm_get_key_rdata_mldsa(hsm_ctx_t *ctx, hsm_session_t *session,
+                        const libhsm_key_t *key)
+{
+    CK_ULONG value_len;
+    unsigned char *value = hsm_get_key_mldsa_value(ctx, session, key, &value_len);
+
+    if (value == NULL) return NULL;
+    return ldns_rdf_new(LDNS_RDF_TYPE_B64, value_len, value);
+}
+
 static ldns_rdf *
 hsm_get_key_rdata(hsm_ctx_t *ctx, hsm_session_t *session,
                   const libhsm_key_t *key)
@@ -1923,6 +1989,8 @@ hsm_get_key_rdata(hsm_ctx_t *ctx, hsm_session_t *session,
             return hsm_get_key_rdata_ecdsa(ctx, session, key);
         case CKK_EC_EDWARDS:
             return hsm_get_key_rdata_eddsa(ctx, session, key);
+        case CKK_ML_DSA:
+            return hsm_get_key_rdata_mldsa(ctx, session, key);
         default:
             return 0;
     }
@@ -2013,6 +2081,244 @@ hsm_digest_through_hsm(hsm_ctx_t *ctx,
     return digest;
 }
 
+
+/* ---------- Algorithm 19 MTL-ML-DSA-44 helpers ---------- */
+
+static const uint64_t mtl_keccak_rc[24] = {
+    0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808AULL, 0x8000000080008000ULL,
+    0x000000000000808BULL, 0x0000000080000001ULL, 0x8000000080008081ULL, 0x8000000000008009ULL,
+    0x000000000000008AULL, 0x0000000000000088ULL, 0x0000000080008009ULL, 0x000000008000000AULL,
+    0x000000008000808BULL, 0x800000000000008BULL, 0x8000000000008089ULL, 0x8000000000008003ULL,
+    0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800AULL, 0x800000008000000AULL,
+    0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL
+};
+static const int mtl_keccak_rot[5][5] = {
+    {0, 36, 3, 41, 18}, {1, 44, 10, 45, 2}, {62, 6, 43, 15, 61},
+    {28, 55, 25, 21, 56}, {27, 20, 39, 8, 14}
+};
+
+static uint64_t
+hsm_rol64(uint64_t x, int n)
+{
+    if (n == 0) {
+        return x;
+    }
+    return (x << n) | (x >> (64 - n));
+}
+
+static void
+hsm_keccakf(uint64_t a[25])
+{
+    int rnd, x, y;
+    uint64_t c[5], d[5], b[25];
+    for (rnd = 0; rnd < 24; rnd++) {
+        for (x = 0; x < 5; x++) {
+            c[x] = a[x] ^ a[x+5] ^ a[x+10] ^ a[x+15] ^ a[x+20];
+        }
+        for (x = 0; x < 5; x++) {
+            d[x] = c[(x+4)%5] ^ hsm_rol64(c[(x+1)%5], 1);
+        }
+        for (x = 0; x < 5; x++) {
+            for (y = 0; y < 5; y++) {
+                a[x+5*y] ^= d[x];
+            }
+        }
+        memset(b, 0, sizeof(b));
+        for (x = 0; x < 5; x++) {
+            for (y = 0; y < 5; y++) {
+                b[y + 5*((2*x + 3*y) % 5)] =
+                    hsm_rol64(a[x+5*y], mtl_keccak_rot[x][y]);
+            }
+        }
+        for (x = 0; x < 5; x++) {
+            for (y = 0; y < 5; y++) {
+                a[x+5*y] = b[x+5*y] ^
+                    ((~b[(x+1)%5 + 5*y]) & b[(x+2)%5 + 5*y]);
+            }
+        }
+        a[0] ^= mtl_keccak_rc[rnd];
+    }
+}
+
+static void
+hsm_cshake_absorb(uint64_t st[25], size_t *pos, const uint8_t *in, size_t len)
+{
+    while (len--) {
+        st[*pos / 8] ^= (uint64_t)(*in++) << (8 * (*pos % 8));
+        if (++(*pos) == 168) {
+            hsm_keccakf(st);
+            *pos = 0;
+        }
+    }
+}
+
+static size_t
+hsm_left_encode(uint8_t *out, uint64_t x)
+{
+    int n = 0;
+    uint64_t t = x;
+    int i;
+    do {
+        n++;
+        t >>= 8;
+    } while (t);
+    out[0] = (uint8_t)n;
+    for (i = 0; i < n; i++) {
+        out[1+i] = (uint8_t)(x >> (8*(n-1-i)));
+    }
+    return (size_t)(1+n);
+}
+
+/* cSHAKE128 with empty N and a short customization string S (SP 800-185). */
+static int
+hsm_cshake128(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen,
+              const char *custom)
+{
+    uint64_t st[25];
+    size_t pos = 0, n = 0, slen = strlen(custom);
+    uint8_t prefix[512], zero = 0, suffix = 0x04;
+    size_t i;
+    memset(st, 0, sizeof(st));
+    if (outlen == 0 || outlen > 168 || slen > 128) {
+        return -1;
+    }
+    n += hsm_left_encode(prefix + n, 168);
+    prefix[n++] = 1;
+    prefix[n++] = 0; /* encode_string("") */
+    n += hsm_left_encode(prefix + n, (uint64_t)slen * 8);
+    memcpy(prefix + n, custom, slen);
+    n += slen;
+    hsm_cshake_absorb(st, &pos, prefix, n);
+    while (pos != 0) {
+        hsm_cshake_absorb(st, &pos, &zero, 1);
+    }
+    hsm_cshake_absorb(st, &pos, in, inlen);
+    hsm_cshake_absorb(st, &pos, &suffix, 1);
+    while (pos < 167) {
+        pos++;
+    }
+    st[167/8] ^= (uint64_t)0x80 << (8*(167%8));
+    hsm_keccakf(st);
+    for (i = 0; i < outlen; i++) {
+        out[i] = (uint8_t)(st[i/8] >> (8*(i%8)));
+    }
+    return 0;
+}
+
+static void
+hsm_put_be16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void
+hsm_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void
+hsm_put_be64(uint8_t *p, uint64_t v)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        p[i] = (uint8_t)(v >> (56 - 8*i));
+    }
+}
+
+/* Build a full 0x01 MTL signature for one RRset as a single-leaf node set. */
+static ldns_rdf *
+hsm_sign_mtl_buffer(hsm_ctx_t *ctx, hsm_session_t *session,
+                    const libhsm_key_t *key, const uint8_t *msg, size_t msglen)
+{
+    uint8_t sid[32], randomizer[16], leaf_hash[16];
+    uint8_t ladder[68];
+    uint8_t inner_sig[HSM_MAX_SIGNATURE_LENGTH];
+    uint8_t full[1 + 76 + 68 + 4 + 2420];
+    uint8_t *leaf = NULL;
+    size_t leaf_len = 32 + 16 + 8 + 1 + msglen;
+    size_t off = 0;
+    CK_ULONG siglen = sizeof(inner_sig);
+    CK_MECHANISM mechanism = { CKM_ML_DSA, NULL_PTR, 0 };
+    CK_RV rv;
+
+    if (!ctx || !session || !key || !msg) {
+        return NULL;
+    }
+    if (msglen > SIZE_MAX - 57) {
+        return NULL;
+    }
+    if (hsm_random_buffer(ctx, sid, sizeof(sid)) != 0 ||
+        hsm_random_buffer(ctx, randomizer, sizeof(randomizer)) != 0) {
+        return NULL;
+    }
+    leaf = malloc(leaf_len);
+    if (!leaf) {
+        return NULL;
+    }
+    memcpy(leaf, sid, 32);
+    memcpy(leaf + 32, randomizer, 16);
+    hsm_put_be64(leaf + 48, 0); /* leaf_index */
+    leaf[56] = 0;               /* len(ctx_msg) */
+    memcpy(leaf + 57, msg, msglen);
+    if (hsm_cshake128(leaf_hash, 16, leaf, leaf_len, "MTLLEAF") != 0) {
+        free(leaf);
+        return NULL;
+    }
+    free(leaf);
+
+    /* Signed ladder: flags=0, SID, rung_count=1, rung (0,0,leaf_hash). */
+    hsm_put_be16(ladder + off, 0); off += 2;
+    memcpy(ladder + off, sid, 32); off += 32;
+    hsm_put_be16(ladder + off, 1); off += 2;
+    hsm_put_be64(ladder + off, 0); off += 8;
+    hsm_put_be64(ladder + off, 0); off += 8;
+    memcpy(ladder + off, leaf_hash, 16); off += 16;
+
+    rv = ((CK_FUNCTION_LIST_PTR)session->module->sym)->C_SignInit(
+                                      session->session,
+                                      &mechanism,
+                                      key->private_key);
+    if (hsm_pkcs11_check_error(ctx, rv, "MTL sign init")) {
+        return NULL;
+    }
+    rv = ((CK_FUNCTION_LIST_PTR)session->module->sym)->C_Sign(
+                                      session->session,
+                                      ladder,
+                                      sizeof(ladder),
+                                      inner_sig,
+                                      &siglen);
+    if (hsm_pkcs11_check_error(ctx, rv, "MTL sign final")) {
+        return NULL;
+    }
+    if (siglen != 2420) {
+        hsm_ctx_set_error(ctx, -1, "hsm_sign_mtl_buffer()",
+            "Unexpected ML-DSA-44 signature length");
+        return NULL;
+    }
+
+    off = 0;
+    full[off++] = 0x01; /* MTL-Type: full */
+    hsm_put_be16(full + off, 0); off += 2; /* condensed flags */
+    memcpy(full + off, sid, 32); off += 32;
+    memcpy(full + off, randomizer, 16); off += 16;
+    hsm_put_be64(full + off, 0); off += 8; /* leaf_index */
+    hsm_put_be64(full + off, 0); off += 8; /* rung_left */
+    hsm_put_be64(full + off, 0); off += 8; /* rung_right */
+    hsm_put_be16(full + off, 0); off += 2; /* sibling_hash_count */
+    memcpy(full + off, ladder, sizeof(ladder)); off += sizeof(ladder);
+    hsm_put_be32(full + off, (uint32_t)siglen); off += 4;
+    memcpy(full + off, inner_sig, siglen); off += siglen;
+    if (off != sizeof(full)) {
+        return NULL;
+    }
+    return ldns_rdf_new_frm_data(LDNS_RDF_TYPE_B64, (size_t)off, full);
+}
+
 static ldns_rdf *
 hsm_sign_buffer(hsm_ctx_t *ctx,
                 ldns_buffer *sign_buf,
@@ -2037,6 +2343,12 @@ hsm_sign_buffer(hsm_ctx_t *ctx,
 
     session = hsm_find_key_session(ctx, key);
     if (!session) return NULL;
+
+    if ((ldns_signing_algorithm)algorithm == LDNS_SIGN_MTLMLDSA44) {
+        return hsm_sign_mtl_buffer(ctx, session, key,
+            (const uint8_t *)ldns_buffer_begin(sign_buf),
+            ldns_buffer_position(sign_buf));
+    }
 
     /* some HSMs don't really handle CKM_SHA1_RSA_PKCS well, so
      * we'll do the hashing manually */
@@ -2095,6 +2407,9 @@ hsm_sign_buffer(hsm_ctx_t *ctx,
             data_direct = 1;
             break;
 #endif
+        case LDNS_SIGN_MLDSA44:
+            data_direct = 1;
+            break;
         default:
             /* log error? or should we not even get here for
              * unsupported algorithms? */
@@ -2145,6 +2460,9 @@ hsm_sign_buffer(hsm_ctx_t *ctx,
             sign_mechanism.mechanism = CKM_EDDSA;
             break;
 #endif
+        case LDNS_SIGN_MLDSA44:
+            sign_mechanism.mechanism = CKM_ML_DSA;
+            break;
         default:
             /* log error? or should we not even get here for
              * unsupported algorithms? */
@@ -3035,6 +3353,73 @@ hsm_generate_eddsa_key(hsm_ctx_t *ctx,
     return new_key;
 }
 
+libhsm_key_t *
+hsm_generate_mldsa_key(hsm_ctx_t *ctx,
+                       const char *repository)
+{
+    CK_RV rv;
+    libhsm_key_t *new_key;
+    hsm_session_t *session;
+    CK_OBJECT_HANDLE publicKey, privateKey;
+    CK_BBOOL ctrue = CK_TRUE;
+    CK_BBOOL cfalse = CK_FALSE;
+    CK_BBOOL cextractable = CK_FALSE;
+    unsigned char id[16];
+    char id_str[33];
+    CK_KEY_TYPE keyType = CKK_ML_DSA;
+    CK_ULONG paramSet = CKP_ML_DSA_44;
+    CK_MECHANISM mechanism = {
+        CKM_ML_DSA_KEY_PAIR_GEN, NULL_PTR, 0
+    };
+
+    session = hsm_find_repository_session(ctx, repository);
+    if (!session) return NULL;
+    cextractable = session->module->config->allow_extract ? CK_TRUE : CK_FALSE;
+
+    generate_unique_id(ctx, id, 16);
+    hsm_hex_unparse(id_str, id, 16);
+
+    CK_ATTRIBUTE publicKeyTemplate[] = {
+        { CKA_PARAMETER_SET,       &paramSet, sizeof(paramSet) },
+        { CKA_LABEL,(CK_UTF8CHAR*) id_str,   strlen(id_str)  },
+        { CKA_ID,                  id,       16              },
+        { CKA_KEY_TYPE,            &keyType, sizeof(keyType) },
+        { CKA_VERIFY,              &ctrue,   sizeof(ctrue)   },
+        { CKA_ENCRYPT,             &cfalse,  sizeof(cfalse)  },
+        { CKA_WRAP,                &cfalse,  sizeof(cfalse)  },
+        { CKA_TOKEN,               &ctrue,   sizeof(ctrue)   }
+    };
+
+    CK_ATTRIBUTE privateKeyTemplate[] = {
+        { CKA_LABEL,(CK_UTF8CHAR*) id_str,   strlen (id_str) },
+        { CKA_ID,                  id,       16              },
+        { CKA_KEY_TYPE,            &keyType, sizeof(keyType) },
+        { CKA_SIGN,                &ctrue,   sizeof(ctrue)   },
+        { CKA_DECRYPT,             &cfalse,  sizeof(cfalse)  },
+        { CKA_UNWRAP,              &cfalse,  sizeof(cfalse)  },
+        { CKA_SENSITIVE,           &ctrue,   sizeof(ctrue)   },
+        { CKA_TOKEN,               &ctrue,   sizeof(ctrue)   },
+        { CKA_PRIVATE,             &ctrue,   sizeof(ctrue)   },
+        { CKA_EXTRACTABLE,         &cextractable, sizeof(cextractable) }
+    };
+
+    rv = ((CK_FUNCTION_LIST_PTR)session->module->sym)->C_GenerateKeyPair(
+            session->session,
+            &mechanism,
+            publicKeyTemplate, sizeof(publicKeyTemplate)/sizeof(publicKeyTemplate[0]),
+            privateKeyTemplate, sizeof(privateKeyTemplate)/sizeof(privateKeyTemplate[0]),
+            &publicKey, &privateKey);
+    if (hsm_pkcs11_check_error(ctx, rv, "generate key pair")) {
+        return NULL;
+    }
+
+    new_key = libhsm_key_new();
+    new_key->modulename = strdup(session->module->name);
+    new_key->public_key = publicKey;
+    new_key->private_key = privateKey;
+    return new_key;
+}
+
 int
 hsm_remove_key(hsm_ctx_t *ctx, libhsm_key_t *key)
 {
@@ -3217,6 +3602,9 @@ hsm_get_key_info(hsm_ctx_t *ctx,
             break;
         case CKK_EC_EDWARDS:
             key_info->algorithm_name = strdup("EDDSA");
+            break;
+        case CKK_ML_DSA:
+            key_info->algorithm_name = strdup("ML-DSA");
             break;
         default:
             CHECKALLOC(key_info->algorithm_name = malloc(HSM_MAX_ALGONAME));
