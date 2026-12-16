@@ -358,6 +358,7 @@ typedef unsigned long ck_key_type_t;
 #define CKK_TWOFISH		(0x21)
 #define CKK_GOSTR3410		(0x30)	/* From PKCS#11 v2.30 - draft 7 */
 #define CKK_EC_EDWARDS		(0x40)
+#define CKK_ML_DSA		(0x4A)
 #define CKK_VENDOR_DEFINED	((unsigned long) (1 << 31))
 
 
@@ -431,6 +432,7 @@ typedef unsigned long ck_attribute_type_t;
 #define CKA_ECDSA_PARAMS		(0x180)
 #define CKA_EC_PARAMS			(0x180)
 #define CKA_EC_POINT			(0x181)
+#define CKA_PARAMETER_SET		(0x61D)
 #define CKA_SECONDARY_AUTH		(0x200)
 #define CKA_AUTH_PIN_FLAGS		(0x201)
 #define CKA_ALWAYS_AUTHENTICATE		(0x202)
@@ -493,6 +495,9 @@ typedef unsigned long ck_mechanism_type_t;
 #define CKM_SHA1_RSA_X9_31		(0xc)
 #define CKM_RSA_PKCS_PSS		(0xd)
 #define CKM_SHA1_RSA_PKCS_PSS		(0xe)
+#define CKM_ML_DSA_KEY_PAIR_GEN		(0x1C)
+#define CKM_ML_DSA			(0x1D)
+#define CKP_ML_DSA_44			(1)
 #define CKM_DSA_KEY_PAIR_GEN		(0x10)
 #define	CKM_DSA				(0x11)
 #define CKM_DSA_SHA1			(0x12)
